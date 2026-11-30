@@ -119,6 +119,24 @@ def _classify(order: dict, items: list = ()) -> str:
         return "in_progress"
     if any(s.get("status") == "received" for s in ships):
         return "delivered"
+    # Every item dead and nothing ever shipped: the order is over. Without this it fell to the
+    # in_progress default below and sat there forever counting overdue days against an ETA for a
+    # part nobody will receive — Q-741462 (1 item, cancelled, no shipments) read "overdue 23d"
+    # while Twist itself had the order at `past`. Only `_bucket` knew about _BAD_ITEM, and that
+    # groups rows INSIDE an order's detail table; the order-level call never consulted it.
+    #
+    # Judged on the ORDER's own counts, not the item list: /orders/<id>/items/ returns an empty
+    # list for some orders (Q-741462 among them — 16 of 17 have detail, it does not), so an
+    # item-list test reads "no dead items" on exactly the order this exists for. The counts come
+    # back on the order record itself and are consistent. The item list is only a fallback for
+    # an order whose counts are missing.
+    if not any(s.get("status") in ("shipped", "received") for s in ships):
+        tot = order.get("total_items") or 0
+        bad = (order.get("cancelled_items") or 0) + (order.get("failed_items") or 0)
+        if tot and bad >= tot:
+            return "cancelled"
+        if not tot and items and all(str(i.get("status")) in _BAD_ITEM for i in items):
+            return "cancelled"
     return "in_progress"
 
 
@@ -683,6 +701,21 @@ _TRANS_COLS_PARTIAL = [("Order", "21%"), ("Parts waiting", "13%"), ("Shipment", 
                        ("Arriving", "16%"), ("Already arrived", "19%")]
 _DELIV_COLS = [("Order", "20%"), ("Parts", "12%"), ("Delivered", "18%"),
                ("Received into LIMS", "20%"), ("Shipment & plate map", "30%")]
+# Cancelled: nothing to chase and nothing to receive, so no ETA and no shipment column — the
+# only live question is what happened and how much of the order it took.
+_CANC_COLS = [("Order", "34%"), ("Parts", "16%"), ("Outcome", "30%"), ("Status", "20%")]
+
+
+def _canc_cell(r: dict) -> str:
+    """What ended the order, counted. Failed and cancelled are named separately — a vendor
+    failure and a deliberate cancellation are different events to the person reading this."""
+    # Order-level counts when the item list is empty, for the same reason _classify prefers
+    # them — the order this column exists for is exactly the one whose items endpoint came
+    # back empty, so the item-derived counts read 0 and the cell printed a bare dash.
+    nf = r["n_failed"] or r["failed"]
+    nc = r["n_cancelled"] or r["cancelled"]
+    bits = ([f'{nf} failed'] if nf else []) + ([f'{nc} cancelled'] if nc else [])
+    return f'<span class="bad">{" · ".join(bits)}</span>' if bits else "—"
 
 
 def _state_tables(rows: list, maps: dict, tag: str, empties: tuple) -> tuple:
@@ -698,6 +731,8 @@ def _state_tables(rows: list, maps: dict, tag: str, empties: tuple) -> tuple:
                    key=lambda r: (r["ordered"] or dt.date.min), reverse=True)
     deliv = sorted([r for r in rows if r["bucket"] == "delivered"],
                    key=lambda r: (r["delivered"] or dt.date.min), reverse=True)
+    canc = sorted([r for r in rows if r["bucket"] == "cancelled"],
+                  key=lambda r: (r["ordered"] or dt.date.min), reverse=True)
 
     any_partial = any(r["partial"] for r in prog)
     t_prog = _table(
@@ -718,7 +753,12 @@ def _state_tables(rows: list, maps: dict, tag: str, empties: tuple) -> tuple:
         lambda r, rid, m: [_order_cell(r), _parts_cell(r, rid), _delivered_when(r),
                            _lims_cell(r), _ship_cell(r, ("received",), m)],
         empties[2], maps, f"{tag}d")
-    return (prog, trans, deliv), (t_prog, t_trans, t_deliv)
+    t_canc = _table(
+        canc, _CANC_COLS,
+        lambda r, rid, m: [_order_cell(r), _parts_cell(r, rid), _canc_cell(r),
+                           _badge(r["status"] or "—", "grey")],
+        empties[3], maps, f"{tag}c")
+    return (prog, trans, deliv, canc), (t_prog, t_trans, t_deliv, t_canc)
 
 
 def _render() -> str:
@@ -744,12 +784,21 @@ def _render() -> str:
     syn = [r for r in rows if r["kind"] == "synpart"]
     oth = [r for r in rows if r["kind"] != "synpart"]
 
-    (prog, trans, deliv), (t_prog, t_trans, t_deliv) = _state_tables(
+    (prog, trans, deliv, canc), (t_prog, t_trans, t_deliv, t_canc) = _state_tables(
         syn, maps, "s", ("Nothing in synthesis right now.", "Nothing in transit.",
-                         "No deliveries in the window."))
-    (oprog, otrans, odeliv), (o_prog, o_trans, o_deliv) = _state_tables(
+                         "No deliveries in the window.", "No cancelled orders."))
+    (oprog, otrans, odeliv, ocanc), (o_prog, o_trans, o_deliv, o_canc) = _state_tables(
         oth, maps, "o", ("No other orders in synthesis.", "No other orders in transit.",
-                         "No other deliveries in the window."))
+                         "No other deliveries in the window.", "No cancelled orders."))
+
+    # Cancelled is an exception state, so its heading appears only when there is something in
+    # it — unlike the three working tables, which always render so their absence is legible.
+    # A permanent "No cancelled orders." under both groups is four lines of noise on a tab
+    # people scan.
+    def _canc_block(n, html_tbl):
+        return (f'<h3 class="sec">Cancelled <span class="cnt">{n}</span></h3>\n{html_tbl}'
+                if n else "")
+    canc_html, ocanc_html = _canc_block(len(canc), t_canc), _canc_block(len(ocanc), o_canc)
 
     # The overview counts the synpart group only — those are the parts the pipeline is
     # waiting on, and that is what these tiles have always meant. Other orders get their
@@ -810,6 +859,8 @@ def _render() -> str:
   <h3 class="sec">Delivered <span class="cnt">{len(deliv)}</span></h3>
   {t_deliv}
 
+  {canc_html}
+
   <h2 class="grp">Other orders on this account <span class="cnt">{len(oth)}</span></h2>
   <p class="sub">No pipeline syn-part points at these — oligos, genes, and other teams' orders.
   Same tracking, kept separate so the synthesis tables above stay the first thing you read.</p>
@@ -822,6 +873,8 @@ def _render() -> str:
 
   <h3 class="sec">Delivered <span class="cnt">{len(odeliv)}</span></h3>
   {o_deliv}
+
+  {ocanc_html}
 
   {note_html}
 </div>
