@@ -1452,9 +1452,15 @@ def _render() -> str:
     # immediate need alone silently dropped parts that are fine today but have no cover if
     # their running builds retry (pAI-19910: 42 on hand, 10 queued, 28 already drawn) — the
     # row vanished instead of saying so. Nothing disappears now; the row states both numbers.
-    out=out[out.apply(
-        lambda x: bool(x["_isbuild"]) or (str(x["Part"]) in ctrl_related)
-                  or int(x["Reactions Available"]) < _target_max(x), axis=1)].reset_index(drop=True)
+    # The mask is built separately so an EMPTY `out` keeps its columns: apply(axis=1) on an
+    # empty frame returns an object-dtype Series, which `out[...]` reads as a COLUMN LIST, not
+    # a boolean mask — every column vanished and the next `out["_isbuild"]` raised KeyError,
+    # taking the whole tab down to the "data unavailable" notice. An all-oligo flag day (every
+    # flagged part starts with "o", so line 267 empties `out`) is a real state, not a failure.
+    _keep=(out.apply(lambda x: bool(x["_isbuild"]) or (str(x["Part"]) in ctrl_related)
+                               or int(x["Reactions Available"]) < _target_max(x), axis=1)
+           if not out.empty else pd.Series(dtype=bool))
+    out=out[_keep].reset_index(drop=True)
 
     i = 0
     def part_exps(part):
