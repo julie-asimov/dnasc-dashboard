@@ -32,6 +32,13 @@ _FALLBACK = ('<div style="padding:24px;color:#6b7280;font:14px -apple-system,san
              'Parts inventory data unavailable — the parts pull (gen_parts_pkl.py) has not run '
              'yet or failed. Check the parts cron / logs/parts_pull.log.</div>')
 
+# Oligos were held back from the actionable views while their handling was TBD. The machinery
+# was already here (730d freshness, the "Reorder" badge, molarity-based rxn counts) and an oligo
+# now borrows its dPart's experiment when it has none of its own, so they group with the work
+# they feed. Still true with this on: oligos stay out of "New builds" (builds_all strips them),
+# so an oligo synthesis workorder shows as "Reorder", not as a build in flight.
+SHOW_OLIGOS = True
+
 # --- "already started?" refill signal: wells tagged REFILL_* in PROCESS_ID ---
 # A refill is finished when it has rearrayed into the 384 Echo source plate — that step is what
 # CREATES the Echo stock wells, so "this process has Echo wells" is the completion test. It is
@@ -263,8 +270,9 @@ def _render() -> str:
     # drifts from the pull as the lab generates/completes workorders between the two — so parts the
     # pull found (e.g. BLOCKED gibson plasmids, in-demand dParts) would silently vanish on rebuild.
     out = r["parts"].copy()
-    # Oligos are still TBD — exclude o- parts from the actionable views for now.
-    out = out[~out["Part"].astype(str).str.startswith("o")].reset_index(drop=True)
+    # o- parts show unless SHOW_OLIGOS is turned back off.
+    if not SHOW_OLIGOS:
+        out = out[~out["Part"].astype(str).str.startswith("o")].reset_index(drop=True)
 
     # All workorder inputs come from the PULL (parts_result.pkl) — the render does ZERO BigQuery.
     wod = r["wod_df"]                                  # active GG/Gibson/PCR workorders
@@ -276,9 +284,16 @@ def _render() -> str:
     cons = _consumers(wod)
 
     tmpl_kids = {}
+    # Oligos get their own map rather than joining tmpl_kids: the sections that read tmpl_kids
+    # label a part "template for d1234", which an oligo is not. This one is only ever used to
+    # borrow an experiment (see part_exps).
+    oligo_kids = {}
     for d, row in dmeta.iterrows():
         t = row.get("DPART_TEMPLATE")
         if pd.notna(t): tmpl_kids.setdefault(str(t), []).append(d)
+        for _oc in ("OLIGO_1", "OLIGO_2"):
+            o = row.get(_oc)
+            if pd.notna(o): oligo_kids.setdefault(str(o), []).append(d)
     flagged = set(out["Part"].astype(str))
 
     refill_status = _make_refill_status(apd, r.get("ngs_df"), now)
@@ -1455,8 +1470,9 @@ def _render() -> str:
     # The mask is built separately so an EMPTY `out` keeps its columns: apply(axis=1) on an
     # empty frame returns an object-dtype Series, which `out[...]` reads as a COLUMN LIST, not
     # a boolean mask — every column vanished and the next `out["_isbuild"]` raised KeyError,
-    # taking the whole tab down to the "data unavailable" notice. An all-oligo flag day (every
-    # flagged part starts with "o", so line 267 empties `out`) is a real state, not a failure.
+    # taking the whole tab down to the "data unavailable" notice. `out` reaching here empty is a
+    # real state, not a failure — it is what an all-oligo flag day looked like under SHOW_OLIGOS
+    # = False, and any day nothing is short looks the same.
     _keep=(out.apply(lambda x: bool(x["_isbuild"]) or (str(x["Part"]) in ctrl_related)
                                or int(x["Reactions Available"]) < _target_max(x), axis=1)
            if not out.empty else pd.Series(dtype=bool))
@@ -1484,6 +1500,15 @@ def _render() -> str:
             for kid in tmpl_kids.get(str(part), []):
                 if kid in flagged:
                     exps |= {e for _,_,_,e in builds_for(kid) if e and e != "—"}
+        # Same borrow for an oligo, one hop over OLIGO_1/OLIGO_2 to the dParts it primes. Only
+        # when the oligo has no experiment of its own: an oligo synthesis workorder names the
+        # experiment directly, and that is the truer answer. The `in flagged` gate the template
+        # hop uses is dropped here on purpose — an oligo is usually short while the dPart it
+        # feeds is fine, so requiring the dPart to ALSO be flagged would leave the oligo filed
+        # under "no project" in exactly the common case.
+        if not exps:
+            for kid in oligo_kids.get(str(part), []):
+                exps |= {e for _,_,_,e in builds_for(kid) if e and e != "—"}
         return sorted(exps)
     _PCOLS='<colgroup><col style="width:26px"><col style="width:19%"><col style="width:14%"><col style="width:12%"><col style="width:21%"><col></colgroup>'
     _HDR=('<tr><th></th><th>Part</th>'
