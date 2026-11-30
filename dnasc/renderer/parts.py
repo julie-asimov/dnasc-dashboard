@@ -1710,7 +1710,12 @@ def _render() -> str:
         return "Other"
     EXPIRE_DAYS={"Plasmid":200,"dPart":200,"SynPart":200,"Oligo":730}
 
-    stk = apd[(apd["WELL_TYPE"]=="Stock") & _is_echo384(apd)].copy()
+    # Oligos are the one type that is NOT Echo-only: 3,156 of their wells sit on 384 Echo source
+    # plates but 1,274 are on 96-well plates (plate 3535 is a Thermo Armadillo), and both age out
+    # at two years. Gating the whole frame on _is_echo384 silently dropped every 96-well oligo
+    # plate from the trash list.
+    _is_oligo_well = apd["STOCK_ID"].astype(str).str.startswith("o")
+    stk = apd[(apd["WELL_TYPE"]=="Stock") & (_is_echo384(apd) | _is_oligo_well)].copy()
     stk = stk[stk["PLATE_LOCATION_BOX"].astype(str).str.startswith("4B-")]
     stk["ptype"]=stk["STOCK_ID"].map(_ptype)
     stk = stk[stk["ptype"]!="Other"]
@@ -1747,6 +1752,9 @@ def _render() -> str:
     extra += trash_section("trash_pl","Trash — Plasmid stock plates","#7c3aed","200 days", exp_by_type["Plasmid"])
     extra += trash_section("trash_dp","Trash — dPart stock plates","#0891b2","200 days", exp_by_type["dPart"])
     extra += trash_section("trash_sp","Trash — 384 rearray with synparts","#15803d","200 days", exp_by_type["SynPart"])
+    # Collected since the EXPIRE_DAYS table was written but never rendered, so an oligo plate past
+    # two years was retired from the inventory count and then shown to nobody.
+    extra += trash_section("trash_ol","Trash — Oligo plates (96 & 384)","#be185d","2 years", exp_by_type["Oligo"])
     extra += err_section      # bottom of the well/plate housekeeping block, with the trash lists
 
     # Overview counts use the DISPLAYED action, so the cards can't disagree with the table
