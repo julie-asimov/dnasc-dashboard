@@ -793,9 +793,25 @@ def _render() -> str:
             f'<div class="d-sit" style="color:{tone}">{html.escape(situation)}</div>'))
         wl=avail_wells(part)
         if wl:
+            # avail_wells applies no age filter — a well stays AVAILABLE in LIMS until its plate is
+            # physically tossed. Listing an expired one under "On hand" offered stock the tab had
+            # already written off: o5139 read "No stock on hand" directly above its own 49.1 µL
+            # well at 870d. Same window the inventory count and the trash list use, so the three
+            # cannot disagree.
+            _win  = 730 if part.startswith("o") else 200
+            _wlab = "2 years" if part.startswith("o") else f"{_win} days"
+            def _agecell(a):
+                if a is None: return "?"
+                if a > _win:
+                    return (f'<span style="color:#be123c;font-weight:700">{a}d</span>'
+                            f'<span style="font-size:9px;color:#be123c"> · past {_wlab}</span>')
+                return f"{a}d"
+            _n_exp = sum(1 for r in wl if r[6] is not None and r[6] > _win)
+            _ttl = (f"Past {_wlab} — trash, do not use" if _n_exp == len(wl)
+                    else "On hand · 4B fridge (4°C)")
             hdr='<tr><td><b>Plate</b></td><td><b>Well</b></td><td><b>Well ID</b></td><td><b>Location</b></td><td><b>Vol</b></td><td><b>Conc</b></td><td><b>Age</b></td></tr>'
-            rws="".join(f'<tr><td>plate {p}</td><td>{co or "?"}</td><td style="font-family:monospace">{wid}</td><td>{html.escape(loc)}</td><td>{_fmt(v)}µL</td><td>{_fmt(cc)} ng/µL</td><td>{a if a is not None else "?"}d</td></tr>' for p,loc,co,wid,v,cc,a in wl)
-            blocks.append(_block("On hand · 4B fridge (4°C)",
+            rws="".join(f'<tr><td>plate {p}</td><td>{co or "?"}</td><td style="font-family:monospace">{wid}</td><td>{html.escape(loc)}</td><td>{_fmt(v)}µL</td><td>{_fmt(cc)} ng/µL</td><td>{_agecell(a)}</td></tr>' for p,loc,co,wid,v,cc,a in wl)
+            blocks.append(_block(_ttl,
                 f'<table class="d-tbl"><tbody>{hdr}{rws}</tbody></table>'))
         else:
             blocks.append(_block("On hand · 4B fridge (4°C)", '<span style="font-size:11px;color:#9ca3af">none in 4B fridge</span>'))
@@ -1767,8 +1783,10 @@ def _render() -> str:
     # Neither glycerol nor DNA. Chips read "Blocked" (plasmid) or "Reorder" (oligo); the tile spans
     # both, and can't be called "Blocked" — that word is already taken by the blocking-WO tile below.
     _n_nosrc  = sum(1 for a in _disp if a=="True")
-    _n_trash  = (len(dispose) + len(exhausted)
-                 + sum(len(exp_by_type[t]) for t in ("Plasmid","dPart","SynPart")))
+    # Every type that gets a trash section below must be counted here, Oligo included — the tile
+    # read 19 while the lists under it totalled 74, because the oligo section was added and this
+    # sum was not. Iterate exp_by_type rather than naming types, so the next one can't be missed.
+    _n_trash  = len(dispose) + len(exhausted) + sum(len(v) for v in exp_by_type.values())
 
     def section_card(title, tri, count, body, desc="", colhdr=""):
         if not body: return ""
