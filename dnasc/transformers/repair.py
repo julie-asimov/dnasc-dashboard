@@ -408,6 +408,35 @@ class RepairTransformer:
 # Module-level function (called from pipeline.py)
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _narrow_ops_to_own_well(ops: pd.DataFrame) -> pd.DataFrame:
+    """Drop (op, row) pairs whose well LIMS attributes to a different process id.
+
+    Pass 1b reaches an op through the plate its Source Well sits on, so every
+    synthetic row sharing that plate inherits it. Bank Overnights plates pack
+    several offline transformations side by side -- plate 17288 holds
+    NEB_well2202611, NEB_well2172126 and NEB_well2202668 at 8 wells each -- so
+    NEB_well2202668 showed the LSP Reviewing / LSP Releasing of pAI-22490, which
+    is its neighbour's LSP, in the same jobs (9687/9690) its own pAI-22533 LSP
+    ran in. Indistinguishable in the timeline, and the row is a transformation
+    that never had an LSP.
+
+    Same three cases as _narrow_to_own_well, and the same reason for separating
+    the last two: a well attributed elsewhere is positive evidence, a NULL is
+    only absence of evidence. own_pid uses the coalesce that assigned the plate
+    in the first place, so a mismatch is LIMS disagreeing with itself about one
+    well, never a difference in how the two were derived.
+    """
+    if "own_pid" not in ops.columns:
+        return ops
+    if ops.empty:
+        return ops.drop(columns=["own_pid"])
+    own   = ops["own_pid"].astype(str).str.strip().str.upper()
+    syn   = ops["synthetic_id"].astype(str).str.strip().str.upper()
+    known = ops["own_pid"].notna() & ~own.isin(["", "NAN", "NONE"])
+    kept  = ops[(known & (own == syn)) | ~known]
+    return kept.drop(columns=["own_pid"])
+
+
 def populate_synthetic_optracker_batch(
     final_df: pd.DataFrame,
     project_id: str = PipelineConfig.PROJECT_ID,
@@ -572,17 +601,24 @@ def populate_synthetic_optracker_batch(
         # Finds ops (e.g. Quant) whose "Plate ID" is not in our LIMS set but whose
         # per-well parameter (Source Well / Well to Quant / Destination Well) IS on
         # one of our known plates.
+        # own_pid is the well's own owner, resolved with the SAME coalesce that
+        # assigned the plate above, so _narrow_ops_to_own_well can tell "this well
+        # is mine" from "this well shares my plate".
         plate_ids_array = plate_ids_str  # same list, reuse
         df = client.query(f"""
             WITH our_wells AS (
-                SELECT w.id AS well_id, w.plate_id
+                SELECT w.id AS well_id, w.plate_id,
+                       COALESCE(d.process_id, g.process_id, w.process_id) AS own_pid
                 FROM `{project_id}.lims__src.well` w
+                LEFT JOIN `{project_id}.lims__src.well_content` c ON c.well_id = w.id
+                LEFT JOIN `{project_id}.lims__src.plasmid_stock` d ON d.id = c.plasmid_stock_id
+                LEFT JOIN `{project_id}.lims__src.strain` g ON g.id = c.strain_id
                 WHERE w.plate_id IN ({plate_ids_array})
             )
             SELECT DISTINCT
                 o.id AS op_id, o.job_id, o.state, {step_ts} AS date_created, o.date_ready,
                 p.name AS protocol_name,
-                ow.plate_id AS ref_id
+                ow.plate_id AS ref_id, ow.own_pid
             FROM `{project_id}.bios__src.operation` o
             JOIN `{project_id}.bios__src.protocol` p ON o.protocol_id = p.id
             JOIN `{project_id}.bios__src.parameter` op_param ON o.id = op_param.operation_id
@@ -594,10 +630,11 @@ def populate_synthetic_optracker_batch(
               AND o.state IN ('SC', 'FA', 'RD', 'RU')
               AND o.date_created >= '{date_filter}'
         """).to_dataframe()
-        return df.merge(
+        merged = df.merge(
             plate_syn_pairs.rename(columns={"plate_id": "ref_id"}),
             on="ref_id", how="inner",
         )
+        return _narrow_ops_to_own_well(merged)
 
     with concurrent.futures.ThreadPoolExecutor() as pool:
         f_1a = pool.submit(_fetch_ops_1a)
