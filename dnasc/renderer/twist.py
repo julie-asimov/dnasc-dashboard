@@ -150,6 +150,15 @@ def _row(order: dict, parts: list, wells: dict, changes: dict, items: list,
     waiting = [p for p in parts if p["vis_status"] == "READY"]
     received = [p for p in parts if p["vis_status"] == "SUCCEEDED"]
     eta = _date(order.get("estimated_completion_date"))
+    # Twist dates every ITEM, and the order-level date is the MAX across them, so seven
+    # delayed parts on Q-773428 moved the headline for all 92 while 85 were still due four
+    # days earlier. Keep the max — it is when the ORDER is done, and what this tab sorts and
+    # ages on — but carry the spread so the cell can lead with the date most parts will hit.
+    pool = [d for d in (_d(i.get("estimated_shipping_date")) for i in items
+                        if str(i.get("status")) == "in_production") if d]
+    pool = pool or [d for d in (_d(i.get("estimated_shipping_date")) for i in items) if d]
+    eta_min = _date(min(pool)) if pool else None
+    eta_last = _date(max(pool)) if pool else None
     due = _date(order.get("due_date"))
     delivered = sorted(d for d in (_date(s.get("received_at")) for s in ships
                                    if s.get("status") == "received") if d)
@@ -172,6 +181,11 @@ def _row(order: dict, parts: list, wells: dict, changes: dict, items: list,
         "status": order.get("status") or "",
         "ordered": _date(order.get("received_date")),
         "eta": eta,
+        # Earliest and latest outstanding item dates, and how many parts sit behind the
+        # earliest. `eta` alone cannot say "85 land 12-17, 7 slipped to 12-21".
+        "eta_min": eta_min,
+        "eta_last": eta_last,
+        "n_slipped": sum(1 for d in pool if eta_min and _date(d) and _date(d) > eta_min),
         "due": due,
         "delivered": delivered[-1] if delivered else None,
         "deliveries": delivered,   # ascending; a multi-box order has several
@@ -289,15 +303,24 @@ def _parts_cell(r: dict, rid: str) -> str:
 
 
 def _eta_cell(r: dict) -> str:
-    """ETA with slip against the promised due date, for orders still at Twist."""
-    if not r["eta"]:
+    """ETA with slip against the promised due date, for orders still at Twist.
+
+    Leads with the EARLIEST outstanding item date rather than the order-level one. Twist's
+    order date is the max over its items, so Q-773428's seven delayed parts printed 12-21
+    across all 92 rows and the date the other 85 will actually hit appeared nowhere. The max
+    is still what the tab sorts and ages on (`r["eta"]`); here it becomes the slip line.
+    """
+    head_date = r.get("eta_min") or r["eta"]
+    if not head_date:
         return '<span class="no">—</span>'
     today = dt.date.today()
-    late = (today - r["eta"]).days
+    late = (today - head_date).days
     if late > 0:
-        head = f'<b class="bad">{r["eta"]}</b> <span class="bad">overdue {late}d</span>'
+        head = f'<b class="bad">{head_date}</b> <span class="bad">overdue {late}d</span>'
     else:
-        head = f'<b>{r["eta"]}</b> <span class="dim">in {-late}d</span>' if late < 0 else f'<b>{r["eta"]}</b> <span class="dim">today</span>'
+        head = f'<b>{head_date}</b> <span class="dim">in {-late}d</span>' if late < 0 else f'<b>{head_date}</b> <span class="dim">today</span>'
+    if r.get("n_slipped") and r.get("eta_last") and r["eta_last"] > head_date:
+        head += f'<div class="amberv">{r["n_slipped"]} slipped to {r["eta_last"]}</div>'
     due = ""
     if r["due"]:
         slip = (r["eta"] - r["due"]).days
@@ -520,6 +543,22 @@ def _item_status(it: dict) -> str:
     return out
 
 
+def _item_eta_cell(it: dict, base) -> str:
+    """Twist's own ship date for ONE part — the only place a part's date can appear.
+
+    The order-level ETA is the max across items, so on Q-773428 the 85 parts due 2026-12-17
+    and the 7 delayed to 2026-12-21 rendered under one 12-21 banner and the split was
+    invisible. `estimated_shipping_date` has been in the pkl since the items endpoint was
+    wired in; it just had no column. Amber once a part is behind the order's earliest date.
+    """
+    d = _date((it or {}).get("estimated_shipping_date"))
+    if not d:
+        return '<span class="no">—</span>'
+    if base and d > base:
+        return f'<span class="amberv">{d}</span>'
+    return f'<span class="dim">{d}</span>'
+
+
 def _retries_cell(p: dict, it: dict) -> str:
     """Retry count. TWO counters exist and only one of them ever moves for a vendor part.
 
@@ -596,10 +635,10 @@ def _detail_row(r: dict, rid: str, ncols: int) -> str:
     # orders are DNA only, and an always-empty column just adds noise to read past.
     has_glyc = bool(r["glyc"])
     head = ('<tr><th>Part</th><th>LIMS</th><th>Twist status</th><th>Progress</th>'
-            '<th>Retries</th><th>Plate / tube · well</th>'
+            '<th>Retries</th><th>ETA</th><th>Plate / tube · well</th>'
             + ('<th>Glycerol</th>' if has_glyc else "")
             + '<th>QC</th><th>Yield (ng)</th><th>Length</th></tr>')
-    ncols_det = 9 + (1 if has_glyc else 0)
+    ncols_det = 10 + (1 if has_glyc else 0)
     body, seen_group = [], None
     for nm, p, it, bucket in rows:
         # One header per (state, plate). Emitted lazily as the sorted list crosses a
@@ -649,6 +688,7 @@ def _detail_row(r: dict, rid: str, ncols: int) -> str:
             + (f'<div class="dim">{_esc(ev)}</div>' if ev else "")
             + '</td>'
             + f'<td>{_retries_cell(p, it)}</td>'
+            + f'<td>{_item_eta_cell(it, r.get("eta_min"))}</td>'
             + f'<td class="mono">{_loc_cell(w)}</td>'
             + (f'<td class="mono">{_loc_cell(r["glyc"].get(nm) or {})}</td>'
                if has_glyc else "")
